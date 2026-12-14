@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2
+
+- Uses less power while apps are hidden. Each Dock check reads a tile's position, size, and badge in one request instead of three, the wallpaper is looked up only when screens, Spaces, or appearance change (and once a minute otherwise), idle checks let macOS group their wakeups, and veils are only redrawn when something about them changed.
+- Stops checking the Dock while the displays are asleep or another user is active.
+
 ## 1.2.1
 
 - Retries when the Dock's accessibility list is temporarily unavailable, so dimming recovers without another app event. Only logs a missing Dock list after more than three seconds of continuous failure.
