@@ -32,27 +32,26 @@ enum DockAX {
     static func appTiles(in list: AXUIElement) -> [DockTile] {
         guard let items: [AXUIElement] = copy(list, kAXChildrenAttribute) else { return [] }
         return items.compactMap { item in
-            guard (copy(item, kAXSubroleAttribute) as String?) == "AXApplicationDockItem",
-                  let url: URL = copy(item, kAXURLAttribute),
-                  let frame = frame(of: item)
+            let values = copyMultiple(item, [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute,
+                                             kAXSizeAttribute, statusLabelAttribute])
+            guard values.count == 5, values[0] as? String == "AXApplicationDockItem",
+                  let url = values[1] as? URL,
+                  let frame = frame(position: values[2], size: values[3])
             else { return nil }
-            return DockTile(element: item, path: normalize(url), frame: frame, badge: badge(of: item))
+            return DockTile(element: item, path: normalize(url), frame: frame, badge: badge(values[4]))
         }
     }
 
     static func frame(of element: AXUIElement) -> CGRect? {
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard let p = axValue(element, kAXPositionAttribute), AXValueGetValue(p, .cgPoint, &origin),
-              let s = axValue(element, kAXSizeAttribute), AXValueGetValue(s, .cgSize, &size)
-        else { return nil }
-        return CGRect(origin: origin, size: size)
+        let values = copyMultiple(element, [kAXPositionAttribute, kAXSizeAttribute])
+        return values.count == 2 ? frame(position: values[0], size: values[1]) : nil
     }
 
-    /// The notification badge text, e.g. "3". Nil when the tile has no badge.
-    static func badge(of element: AXUIElement) -> String? {
-        let label: String? = copy(element, "AXStatusLabel")
-        return label?.isEmpty == false ? label : nil
+    /// The tile's frame and its notification badge text (e.g. "3", nil without a badge).
+    static func frameAndBadge(of element: AXUIElement) -> (frame: CGRect, badge: String?)? {
+        let values = copyMultiple(element, [kAXPositionAttribute, kAXSizeAttribute, statusLabelAttribute])
+        guard values.count == 3, let frame = frame(position: values[0], size: values[1]) else { return nil }
+        return (frame, badge(values[2]))
     }
 
     static func normalize(_ url: URL) -> String {
@@ -67,12 +66,31 @@ enum DockAX {
         return value as? T
     }
 
-    private static func axValue(_ element: AXUIElement, _ name: String) -> AXValue? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXValueGetTypeID()
+    private static let statusLabelAttribute = "AXStatusLabel"
+
+    /// Reads several attributes in one round trip to the Dock instead of one each. An attribute the element lacks
+    /// comes back as an AXValue of the error type, which the callers' casts and checks reject.
+    private static func copyMultiple(_ element: AXUIElement, _ names: [String]) -> [AnyObject] {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values) == .success,
+              let values = values as? [AnyObject], values.count == names.count
+        else { return [] }
+        return values
+    }
+
+    private static func frame(position: AnyObject, size: AnyObject) -> CGRect? {
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+              AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent)
         else { return nil }
-        return (value as! AXValue)
+        return CGRect(origin: origin, size: extent)
+    }
+
+    private static func badge(_ value: AnyObject) -> String? {
+        let label = value as? String
+        return label?.isEmpty == false ? label : nil
     }
 }
 
@@ -288,6 +306,7 @@ final class VeilWindow: NSWindow {
     private let dotLayer = CALayer()
     private let badgeMask = CAShapeLayer()
     private var lastGeometry: (CGRect, CGRect, CGRect?)?
+    private var lastColors: (icon: NSColor, dot: NSColor)?
 
     init() {
         super.init(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
@@ -321,12 +340,19 @@ final class VeilWindow: NSWindow {
             CGRect(x: r.minX - union.minX, y: union.maxY - r.maxY, width: r.width, height: r.height)
         }
 
+        let geometryChanged = lastGeometry.map { $0 != (g.icon, g.dot, g.badge) } ?? true
+        let colorsChanged = lastColors.map { $0.icon != iconColor || $0.dot != dotColor } ?? true
+        guard self.frame != frame || geometryChanged || colorsChanged else { return }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if self.frame != frame { setFrame(frame, display: false) }
-        iconLayer.backgroundColor = iconColor.cgColor
-        dotLayer.backgroundColor = dotColor.cgColor
-        if lastGeometry == nil || lastGeometry! != (g.icon, g.dot, g.badge) {
+        if colorsChanged {
+            lastColors = (iconColor, dotColor)
+            iconLayer.backgroundColor = iconColor.cgColor
+            dotLayer.backgroundColor = dotColor.cgColor
+        }
+        if geometryChanged {
             lastGeometry = (g.icon, g.dot, g.badge)
             let iconFrame = local(g.icon)
             iconLayer.frame = iconFrame
@@ -370,6 +396,11 @@ final class Controller: NSObject, NSMenuDelegate {
     private var settledFrames = 0
     private var missingTilesSince: Date?
     private var missingDockListSince: Date?
+    private var wallpaperStale = true
+    private var lastWallpaperReload = Date.distantPast
+    private var screensAsleep = false
+    private var sessionInactive = false
+    private var paused: Bool { screensAsleep || sessionInactive }
     // Read once per full refresh; the display-frame path must stay cheap.
     private var edge = DockEdge.bottom
     private var iconColor = NSColor.clear
@@ -393,13 +424,21 @@ final class Controller: NSObject, NSMenuDelegate {
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
                      NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+                     NSWorkspace.didActivateApplicationNotification] {
             workspace.addObserver(self, selector: #selector(changed), name: name, object: nil)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(changed),
+        workspace.addObserver(self, selector: #selector(surroundingsChanged),
+                              name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(surroundingsChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(changed),
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(surroundingsChanged),
                                                             name: .init("AppleInterfaceThemeChangedNotification"), object: nil)
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(stopWatching(_:)), name: name, object: nil)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resumeWatching(_:)), name: name, object: nil)
+        }
 
         registerLoginItemOnFirstLaunch()
         if !AXIsProcessTrusted() {
@@ -417,6 +456,25 @@ final class Controller: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Screens, Spaces, and appearance decide which wallpaper sits behind the Dock.
+    @objc private func surroundingsChanged() {
+        wallpaperStale = true
+        changed()
+    }
+
+    /// Nobody can see the Dock while the displays sleep or another user is active, so stop polling it.
+    @objc private func stopWatching(_ note: Notification) {
+        if note.name == NSWorkspace.screensDidSleepNotification { screensAsleep = true } else { sessionInactive = true }
+        idleTimer?.invalidate()
+        idleTimer = nil
+        stopDisplayLink()
+    }
+
+    @objc private func resumeWatching(_ note: Notification) {
+        if note.name == NSWorkspace.screensDidWakeNotification { screensAsleep = false } else { sessionInactive = false }
+        if !paused { surroundingsChanged() }
+    }
+
     private func hiddenApps() -> [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter { $0.isHidden && $0.activationPolicy == .regular }
     }
@@ -424,7 +482,8 @@ final class Controller: NSObject, NSMenuDelegate {
     /// Re-reads the whole Dock and rebuilds the veils.
     private func refresh() {
         let hidden = hiddenApps()
-        statusItem.button?.title = hidden.isEmpty ? "" : " \(hidden.count)"
+        let title = hidden.isEmpty ? "" : " \(hidden.count)"
+        if statusItem.button?.title != title { statusItem.button?.title = title }
         lastFullRefresh = Date()
 
         let trusted = AXIsProcessTrusted()
@@ -456,7 +515,13 @@ final class Controller: NSObject, NSMenuDelegate {
             ErrorLog.record("unknownDockOrientation", "The Dock's orientation setting is \"\(raw)\".")
         }
         lightMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
-        if lightMode { wallpaper.reload() }
+        // Each wallpaper lookup is a round trip to the wallpaper service. macOS posts no public notification when the
+        // picture changes, so besides the screen, Space, and appearance changes, check once a minute.
+        if lightMode && (wallpaperStale || Date().timeIntervalSince(lastWallpaperReload) > 60) {
+            wallpaper.reload()
+            wallpaperStale = false
+            lastWallpaperReload = Date()
+        }
         iconColor = veilColor(opacityKey: "opacity", fallback: 0.55)
         dotColor = veilColor(opacityKey: "dotOpacity", fallback: 0.7)
         let hiddenPaths = Set(hidden.compactMap { $0.bundleURL.map(DockAX.normalize) })
@@ -567,7 +632,7 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     private func startDisplayLink() {
-        guard displayLink == nil, let screen = NSScreen.screens.first else { return }
+        guard displayLink == nil, !paused, let screen = NSScreen.screens.first else { return }
         settledFrames = 0
         let link = screen.displayLink(target: self, selector: #selector(displayFrame))
         link.add(to: .main, forMode: .common)
@@ -591,10 +656,14 @@ final class Controller: NSObject, NSMenuDelegate {
 
     private func scheduleIdle(after interval: TimeInterval?) {
         idleTimer?.invalidate()
-        guard let interval else { return }
-        idleTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+        idleTimer = nil
+        guard let interval, !paused else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.idleTick() }
         }
+        // Lets macOS fire this together with other wakeups instead of waking the CPU just for it.
+        timer.tolerance = interval * 0.2
+        idleTimer = timer
     }
 
     /// Badges, Dock position, and icon size change without any notification, so check the hidden tiles twice a
@@ -606,11 +675,11 @@ final class Controller: NSObject, NSMenuDelegate {
         }
         var changed = false
         for i in hiddenTiles.indices {
-            guard let frame = DockAX.frame(of: hiddenTiles[i].element) else {
+            guard let current = DockAX.frameAndBadge(of: hiddenTiles[i].element) else {
                 refresh()  // The element went away (Dock restarted or tile removed).
                 return
             }
-            let badge = DockAX.badge(of: hiddenTiles[i].element)
+            let (frame, badge) = current
             if frame != hiddenTiles[i].frame || badge != hiddenTiles[i].badge {
                 hiddenTiles[i].frame = frame
                 hiddenTiles[i].badge = badge
